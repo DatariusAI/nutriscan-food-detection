@@ -2,6 +2,7 @@
 torch
 torchvision
 ultralytics>=8.3
+transformers>=4.44
 plotly
 pandas
 pillow

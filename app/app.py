@@ -1,7 +1,8 @@
 """NutriScan - AI food detection & nutrition analysis (Streamlit).
 
-Pipeline: YOLO detector finds food regions -> YOLO classifier labels each crop
-(falls back to the detector's own label) -> nutrition lookup -> meal summary.
+Pipeline (selected in the Milestone 2 notebook, shared with the Gradio app through nutriscan_core.py):
+YOLO11s detector finds each food item -> CLIP ViT-B/16 + linear probe names each crop
+-> unknown-food gate and "did you mean?" -> nutrition lookup -> meal summary.
 """
 import io, json, os, time
 os.environ.setdefault("YOLO_CONFIG_DIR", "/tmp/Ultralytics")
@@ -14,26 +15,8 @@ import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).parent
-DET_W = ROOT / "weights" / "detector.pt"
-CLS_W = ROOT / "weights" / "classifier.pt"
-NUTRI = json.load(open(ROOT / "nutrition.json"))
-HUB_REPO = os.environ.get("NUTRISCAN_MODEL_REPO", "DatariusAI/nutriscan-food-models")
-
-
-def hub_file(name):
-    """Local file if bundled, otherwise fetched from the public Hugging Face model repo."""
-    local = ROOT / name
-    if local.exists():
-        return local
-    try:
-        from huggingface_hub import hf_hub_download
-        return Path(hf_hub_download(HUB_REPO, name))
-    except Exception:
-        return None
-
-
-_m = hub_file("metrics.json")
-METRICS = json.load(open(_m)) if _m else {}
+import sys; sys.path.insert(0, str(ROOT))
+from nutriscan_core import NutriScan, NUTRI, METRICS, fetch
 
 st.set_page_config(page_title="NutriScan · AI Food Detection", page_icon="🥗", layout="wide",
                    initial_sidebar_state="expanded")
@@ -46,7 +29,7 @@ st.markdown("""
 html,body,[class*="css"]{font-family:'Inter',sans-serif;}
 .stApp{background:radial-gradient(1200px 500px at 10% -10%,#e8f5ec 0%,transparent 60%),
        radial-gradient(900px 400px at 110% 0%,#fdeee6 0%,transparent 55%),var(--cream);}
-.block-container{padding-top:1.4rem;max-width:1250px;}
+.block-container{padding-top:3.6rem;max-width:1250px;}
 h1,h2,h3{font-family:'Fraunces',serif!important;color:var(--ink);letter-spacing:-.01em;}
 .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:2rem;padding:1.6rem 2rem;border-radius:22px;
       background:linear-gradient(120deg,#16432c 0%,#2f7d4f 55%,#52b788 100%);color:#fff;box-shadow:0 18px 40px -18px #16432c88;margin-bottom:1.2rem;}
@@ -74,23 +57,9 @@ footer{visibility:hidden;}
 
 
 # ----------------------------------------------------------------- models
-@st.cache_resource(show_spinner="Loading models…")
-def load_models():
-    from ultralytics import YOLO
-    repo = os.environ.get("NUTRISCAN_MODEL_REPO", "DatariusAI/nutriscan-food-models")
-    paths = {}
-    for key, local in (("det", DET_W), ("cls", CLS_W)):
-        if local.exists():
-            paths[key] = str(local)
-        else:  # e.g. Streamlit Cloud: pull weights from the Hugging Face model repo
-            try:
-                from huggingface_hub import hf_hub_download
-                paths[key] = hf_hub_download(repo, f"weights/{local.name}")
-            except Exception:
-                paths[key] = None
-    det = YOLO(paths["det"]) if paths["det"] else None
-    cls = YOLO(paths["cls"]) if paths["cls"] else None
-    return det, cls
+@st.cache_resource(show_spinner="Loading models… (first start takes about a minute)")
+def load_engine():
+    return NutriScan()
 
 
 def pretty(name: str) -> str:
@@ -100,27 +69,10 @@ def pretty(name: str) -> str:
 PALETTE = ["#2f7d4f", "#e4572e", "#f2a541", "#3a86ff", "#8338ec", "#ff006e", "#06a77d", "#ffbe0b"]
 
 
-def analyse(img: Image.Image, conf: float, use_cls: bool, portion: float):
-    det, cls = load_models()
+def analyse(img: Image.Image, conf: float, portion: float):
     rgb = img.convert("RGB")
-    t0 = time.time()
-    items = []
-    if det is not None:
-        r = det.predict(rgb, conf=conf, iou=0.5, verbose=False, imgsz=640)[0]
-        for b in r.boxes:
-            x1, y1, x2, y2 = [int(v) for v in b.xyxy[0].tolist()]
-            label, score = r.names[int(b.cls)], float(b.conf)
-            crop = rgb.crop((x1, y1, x2, y2))
-            src = "detector"
-            if use_cls and cls is not None and crop.width > 8 and crop.height > 8:
-                c = cls.predict(crop, verbose=False, imgsz=224)[0]
-                cl, cs = c.names[int(c.probs.top1)], float(c.probs.top1conf)
-                if cs >= score:
-                    label, score, src = cl, cs, "classifier"
-            items.append(dict(label=label, conf=score, box=(x1, y1, x2, y2), crop=crop, src=src))
-    # No whole-image fallback: if the detector finds none of the 17 known dishes, we say so
-    # instead of forcing the photo into the closest class (the classifier is overconfident on unseen foods).
-    ms = (time.time() - t0) * 1000
+    items, ms = load_engine().analyse(rgb, conf=conf, portion=portion)
+    # Items below the confidence gate are dropped by the engine: if none is left, we say so instead of guessing.
 
     # draw
     out = rgb.copy()
@@ -137,31 +89,38 @@ def analyse(img: Image.Image, conf: float, use_cls: bool, portion: float):
         txt = f" {pretty(it['label'])} {it['conf']:.0%} "
         tb = d.textbbox((x1, y1), txt, font=font)
         h = tb[3] - tb[1] + 8
-        ty = max(0, y1 - h)
+        ty = y1 - h if y1 - h >= 0 else y1 + lw          # above the box, or just inside it near the top edge
         d.rounded_rectangle((x1, ty, x1 + tb[2] - tb[0] + 6, ty + h), radius=6, fill=col)
         d.text((x1 + 3, ty + 2), txt, fill="white", font=font)
-        n = NUTRI.get(it["label"], dict(serving_g=150, kcal=300, protein_g=10, carbs_g=35, fat_g=12,
-                                        group="Food", swap="—"))
-        it.update({k: (v * portion if isinstance(v, (int, float)) else v) for k, v in n.items()})
     return out, items, ms
 
 
-def donut(p, c, f):
+def donut(p, c, f, total):
     kc = [p * 4, c * 4, f * 9]
     fig = go.Figure(go.Pie(labels=["Protein", "Carbs", "Fat"], values=kc, hole=.68, sort=False,
                            marker=dict(colors=["#2f7d4f", "#f2a541", "#e4572e"]), textinfo="percent"))
     fig.update_layout(height=260, margin=dict(t=10, b=10, l=10, r=10), showlegend=True,
                       legend=dict(orientation="h", y=-.08), paper_bgcolor="rgba(0,0,0,0)",
-                      annotations=[dict(text=f"<b>{sum(kc):.0f}</b><br>kcal", showarrow=False, font_size=18)])
+                      annotations=[dict(text=f"<b>{total:.0f}</b><br>kcal", showarrow=False, font_size=18)])
     return fig
 
 
 def gauge(val, goal):
-    fig = go.Figure(go.Indicator(mode="gauge+number", value=val, number=dict(suffix=" kcal"),
+    fig = go.Figure(go.Indicator(mode="gauge+number", value=val, number=dict(suffix=" kcal", font=dict(size=30)),
         gauge=dict(axis=dict(range=[0, goal]), bar=dict(color="#2f7d4f"),
                    steps=[dict(range=[0, goal * .8], color="#e8f5ec"), dict(range=[goal * .8, goal], color="#fdeee6")])))
-    fig.update_layout(height=230, margin=dict(t=30, b=0, l=20, r=20), paper_bgcolor="rgba(0,0,0,0)")
+    fig.update_layout(height=250, margin=dict(t=30, b=10, l=45, r=45), paper_bgcolor="rgba(0,0,0,0)")
     return fig
+
+
+def local_time() -> str:
+    """Clock time in the visitor's own time zone (the server runs on UTC)."""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo(st.context.timezone or "UTC")).strftime("%H:%M")
+    except Exception:
+        return time.strftime("%H:%M")
 
 
 def img_b64(im: Image.Image) -> str:
@@ -179,10 +138,9 @@ with st.sidebar:
     portion = st.select_slider("Portion size", options=[0.5, 0.75, 1.0, 1.25, 1.5, 2.0], value=1.0,
                                format_func=lambda x: f"{x}× serving")
     conf = st.slider("Detection confidence", 0.05, 0.9, 0.45, 0.05, help="Higher = only confident dishes. Lower it to catch side items on busy plates.")
-    use_cls = st.toggle("Refine labels with classifier", value=True)
     st.divider()
-    det, cls = load_models()
-    st.markdown(f"**Detector:** {'✅ loaded' if det else '⚠️ missing'}  \n**Classifier:** {'✅ loaded' if cls else '⚠️ missing'}")
+    load_engine()
+    st.markdown("**Detector:** YOLO11s ✅  \n**Classifier:** CLIP + linear probe ✅")
     if METRICS:
         st.markdown("**Model scorecard**")
         for k, v in METRICS.items():
@@ -193,7 +151,7 @@ if "log" not in st.session_state:
 
 # ----------------------------------------------------------------- hero
 st.markdown(f"""<div class="hero"><div>
-<span class="pill">YOLO detection</span><span class="pill">Food classification</span><span class="pill">{len(NUTRI)} dishes</span><span class="pill">Says so when unsure</span>
+<span class="pill">YOLO11 detection</span><span class="pill">CLIP classification</span><span class="pill">{len(NUTRI)} dishes</span><span class="pill">Says so when unsure</span>
 <h1>Know your plate<br>in one photo.</h1>
 <p>NutriScan finds every food item in your picture, names it, and turns it into calories and macros — with a healthier swap for each.</p>
 </div><div style="font-size:4.2rem;line-height:1">🍱</div></div>""", unsafe_allow_html=True)
@@ -214,8 +172,7 @@ with tab_scan:
         else:
             samples = sorted((ROOT / "samples").glob("*.jpg")) if (ROOT / "samples").exists() else []
             if not samples:
-                got = [hub_file(f"samples/{c}__1.jpg") for c in NUTRI]
-                samples = [p for p in got if p]
+                samples = []
             if samples:
                 pick = st.selectbox("Sample image", samples, format_func=lambda p: pretty(p.stem.split("__")[0]))
                 img = Image.open(pick)
@@ -223,7 +180,7 @@ with tab_scan:
                 st.info("No sample images bundled.")
     if img is not None:
         with st.spinner("Scanning your plate…"):
-            annotated, items, ms = analyse(img, conf, use_cls, portion)
+            annotated, items, ms = analyse(img, conf, portion)
         with c1:
             st.image(annotated, width="stretch")
             st.caption(f"{len(items)} item(s) · {ms:.0f} ms")
@@ -240,16 +197,16 @@ with tab_scan:
                                   (k3, f"{tc:.0f}g", "carbs"), (k4, f"{tf:.0f}g", "fat")]:
                     col.markdown(f'<div class="card"><div class="kpi">{v}</div><div class="kpi-l">{l}</div></div>',
                                  unsafe_allow_html=True)
-                st.plotly_chart(donut(tp, tc, tf), width="stretch", config={"displayModeBar": False})
+                st.plotly_chart(donut(tp, tc, tf, tk), width="stretch", config={"displayModeBar": False})
                 for it in items:
                     st.markdown(f"""<div class="item"><img src="data:image/jpeg;base64,{img_b64(it['crop'])}"/>
 <div><div class="nm">{pretty(it['label'])}<span class="tag">{it['group']}</span></div>
 <div class="macro">{it['kcal']:.0f} kcal · P {it['protein_g']:.0f}g · C {it['carbs_g']:.0f}g · F {it['fat_g']:.0f}g · ~{it['serving_g']:.0f} g</div>
 <div class="conf"><div style="width:{it['conf']*100:.0f}%"></div></div>
-<div class="swap">💡 Swap: {it['swap']}</div></div></div>""", unsafe_allow_html=True)
+<div class="swap">💡 Swap: {it['swap']}</div>{f'<div class="macro">Did you mean <b>{pretty(it["alt"])}</b>? ({it["alt_conf"]:.0%})</div>' if it.get("alt") else ""}</div></div>""", unsafe_allow_html=True)
                 if st.button("➕ Add this meal to today's log", width="stretch"):
                     for it in items:
-                        st.session_state.log.append(dict(time=time.strftime("%H:%M"), food=pretty(it["label"]),
+                        st.session_state.log.append(dict(time=local_time(), food=pretty(it["label"]),
                             kcal=round(it["kcal"]), protein_g=round(it["protein_g"]),
                             carbs_g=round(it["carbs_g"]), fat_g=round(it["fat_g"])))
                     st.success("Logged!")
@@ -278,10 +235,13 @@ with tab_log:
 with tab_about:
     st.markdown("""
 ### Two-stage pipeline
-1. **Detection** — a YOLO model fine-tuned on the food images finds each item and draws a box around it.
-2. **Classification** — each box is cropped and passed to a YOLO classification model fine-tuned on the same classes.
-   The app keeps whichever label has higher confidence.
-3. **Nutrition** — the label is looked up in a per-serving nutrition table and scaled by the portion slider.
+1. **Detection** — a YOLO11s model, trained on boxes drawn by Grounding DINO, finds each item and draws a box around it.
+2. **Classification** — each box is cropped and named by CLIP ViT-B/16 with a linear probe, the model selected in the
+   Milestone 2 notebook (96.1% test accuracy). On a single-item plate the whole photo is also used.
+3. **Unknown foods** — if the best answer is below 45%, the app says it doesn't know the dish. If the top two answers are close, it asks "did you mean …?".
+4. **Nutrition** — the label is looked up in a per-serving nutrition table and scaled by the portion slider.
+
+The Gradio app on Hugging Face runs the same code (`nutriscan_core.py`), so both apps give the same answer for the same photo.
 
 Nutrition values are approximate per typical serving and are for guidance only, not medical advice.
 """)

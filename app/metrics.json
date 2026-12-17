@@ -1,9 +1,9 @@
 {
- "Classifier": "YOLO11s-cls",
- "Classifier test accuracy": "89.0%",
- "Classifier macro-F1": "0.884",
- "Detector mAP@0.5": "0.786",
- "Detector mAP@0.5:0.95": "0.687",
- "Pipeline accuracy (detect\u2192classify)": "88.6%",
- "Classes": 17
+ "Detector": "YOLO11s (trained on the Part A boxes)",
+ "Detector mAP@0.5": "0.784",
+ "Classifier": "CLIP ViT-B/16 + linear probe",
+ "Classifier test accuracy": "96.1%",
+ "Classifier macro-F1": "0.957",
+ "App pipeline accuracy (999 test photos)": "95.0%",
+ "Dishes": 17
 }

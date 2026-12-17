@@ -20,7 +20,7 @@ The data has **no bounding boxes**, only class folders.
 
 ## Approach
 ```
-photo ──► YOLO11s detector ──► box crops ──► YOLO11s-cls classifier ──► label + confidence ──► nutrition table ──► meal summary
+photo ──► YOLO11s detector ──► box crops ──► CLIP ViT-B/16 + linear probe ──► label + confidence (gate, "did you mean?") ──► nutrition table ──► meal summary
 ```
 | Step | Method |
 |---|---|
@@ -29,9 +29,13 @@ photo ──► YOLO11s detector ──► box crops ──► YOLO11s-cls class
 | Classifier B | EfficientNet-B0 (torchvision), weighted sampler, label smoothing, mixed precision |
 | Box labels | Grounding DINO (open-vocabulary detector) prompted with "food." + class name → pseudo-boxes |
 | Detector | YOLO11s, COCO-pretrained, 512 px, trained on the pseudo-boxes |
-| Pipeline | Detector proposes boxes, classifier re-labels each crop, keep the more confident label |
+| Pipeline (Milestone 2) | Detector proposes boxes; CLIP + linear probe names each crop (whole photo blended in for single items, used alone if no box); answers below 0.45 are not named; close top-2 answers trigger "did you mean?" |
 
-## Results (held-out test split)
+## Milestone 2: classifier selected for the apps
+
+Nine classifiers were compared on the same 2,439 test photos (base CNN 29.8%, tuned CNN 73.8%, EfficientNet-B0 88.9%, YOLO11s-cls 89.0%, ResNet-50 90.7%, Swin-T 92.0%, CLIP zero-shot 95.4%, **CLIP ViT-B/16 + linear probe 96.1%, macro-F1 0.957, apple-pie F1 0.881**). Both apps now run the selected model through one shared module, [`app/nutriscan_core.py`](app/nutriscan_core.py). The full app pipeline names the right dish for 95.0% of 999 detection test photos.
+
+## Results (held-out test split, Milestone 1 models)
 **Classification**
 
 | Model | Accuracy | Macro-F1 | Apple-pie F1 | ms / image (T4) | Params (M) |
